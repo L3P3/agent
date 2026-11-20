@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-const exec = require('child_process').exec;
-const readFileSync = require('fs').readFileSync;
+const child_process = require('child_process');
 const os = require('os');
 
 const IS_WINDOWS = process.platform === 'win32';
@@ -11,6 +10,14 @@ const SHELL = (
 	?	process.env.ComSpec || process.env.COMSPEC || 'cmd.exe'
 	:	'bash'
 );
+let HAS_BASH = false;
+if (IS_WINDOWS) {
+	try {
+		child_process.execSync('bash -c "exit 0"', { shell: SHELL, stdio: 'ignore', timeout: 5000 });
+		HAS_BASH = true;
+	}
+	catch (error) {}
+}
 
 let config = {};
 if (
@@ -18,7 +25,8 @@ if (
 ) {
 	try {
 		config = JSON.parse(
-			readFileSync('/etc/agent.json', 'utf-8')
+			require('fs')
+				.readFileSync('/etc/agent.json', 'utf-8')
 		);
 		if (!config) throw new Error('error: config file is empty');
 	}
@@ -48,6 +56,12 @@ const TOOLS = [{
 				command: {
 					type: 'string',
 					description: 'The exact shell command to execute.',
+				},
+				timeout: {
+					type: 'integer',
+					minimum: 1,
+					maximum: 2147483,
+					description: 'The maximum time in seconds to wait for the command to finish. Example: For stuff that could take very long, use 86400. For instant stuff, use 5.',
 				},
 			},
 			required: ['command'],
@@ -111,11 +125,25 @@ const api_request = body => new Promise((resolve, reject) => {
 	request.end(data);
 });
 
-const command_run = cmd => new Promise(resolve => {
-	exec(cmd, {
+const command_run = (cmd, timeout) => new Promise(resolve => {
+	let finished = false;
+	let partial_stdout = '';
+	let partial_stderr = '';
+	const child = child_process.exec(cmd, {
 		maxBuffer: 1024 * 50,
 		shell: SHELL,
+		detached: !IS_WINDOWS,
+		env: Object.assign({}, process.env, {
+			PAGER: IS_WINDOWS ? '' : 'cat',
+			GIT_PAGER: 'cat',
+			GH_PAGER: IS_WINDOWS ? '' : 'cat',
+			MANPAGER: IS_WINDOWS ? '' : 'cat',
+			SYSTEMD_PAGER: 'cat',
+		}),
 	}, (error, stdout, stderr) => {
+		if (finished) return;
+		finished = true;
+		clearTimeout(timer);
 		let output = stdout.trim();
 		if (stderr = stderr.trim()) {
 			if (output) output += '\n';
@@ -127,13 +155,50 @@ const command_run = cmd => new Promise(resolve => {
 		}
 		resolve(output);
 	});
+	// Commands are non-interactive: EOF prevents programs waiting for input.
+	child.stdin.on('error', () => {});
+	child.stdin.end();
+	child.stdout.on('data', chunk => {
+		partial_stdout = (partial_stdout + chunk).slice(0, 1024 * 50);
+	});
+	child.stderr.on('data', chunk => {
+		partial_stderr = (partial_stderr + chunk).slice(0, 1024 * 50);
+	});
+	const timer = setTimeout(() => {
+		if (finished) return;
+		finished = true;
+		if (IS_WINDOWS && child.pid) {
+			// Kill descendants as well as cmd.exe, which can retain pipes.
+			child_process.execFile('taskkill', ['/pid', String(child.pid), '/t', '/f'], { timeout: 5000 }, () => {
+				child.kill();
+			});
+		}
+		else {
+			try {
+				if (child.pid) process.kill(-child.pid, 'SIGKILL');
+				else child.kill();
+			}
+			catch (error) {
+				child.kill();
+			}
+		}
+		child.stdout.destroy();
+		child.stderr.destroy();
+		let output = partial_stdout.trim();
+		if (partial_stderr.trim()) {
+			if (output) output += '\n';
+			output += '[stderr]\n' + partial_stderr.trim();
+		}
+		if (output) output += '\n';
+		resolve(output + '[command timed out after ' + timeout + ' seconds]');
+	}, timeout * 1e3);
 });
 
 const agent_run = (prompt, quiet) => {
 	const messages = [
 		{
 			role: 'system',
-			content: `You are an autonomous agent running locally under ${process.platform}:${process.arch}${IS_WINDOWS ? ':v' + os.release() : ''}. You were developed by L3P3 and are on version ${VERSION}. You accomplish tasks by executing shell commands. Inspect the environment, take necessary actions, and report final results directly to the user when finished. ${IS_WINDOWS ? 'Use Windows command prompt (cmd.exe) syntax, not bash or PowerShell syntax.' : 'Use bash syntax. To view/edit files, use the sed command. Do http(s) requests with curl when you like to.'} Do not ask questions, only finish the tasks properly or stop when you think you would do serious damage the user has not intended. Clean up after yourself.`,
+			content: `You are an autonomous agent running locally under ${process.platform}:${process.arch}${IS_WINDOWS ? ':v' + os.release() : ''}. You were developed by L3P3 and are on version ${VERSION}. You accomplish tasks by executing shell commands. Inspect the environment, take necessary actions, and report final results directly to the user when finished. ${IS_WINDOWS ? 'Use Windows command prompt (cmd.exe) syntax, not PowerShell syntax.' + (HAS_BASH ? ' When needed, you may run POSIX commands via bash -c.' : ' Do not use bash syntax.') : 'Use bash syntax. To view/edit files, use the sed command. Do http(s) requests with curl when you like to.'} Do not ask questions, only finish the tasks properly or stop when you think you would do serious damage the user has not intended. Clean up after yourself.`,
 		},
 		{
 			role: 'user',
@@ -170,7 +235,11 @@ const agent_run = (prompt, quiet) => {
 					if (tool_call.function.name === 'run_shell_command') {
 						const args = JSON.parse(tool_call.function.arguments);
 						if (!quiet) console.log(FONT_COMMAND + (IS_WINDOWS ? '> ' : '$ ') + args.command + FONT_NORMAL);
-						output = command_run(args.command);
+						const timeout = parseInt(args.timeout);
+						output = command_run(
+							args.command,
+							isNaN(timeout) || timeout < 1 ? 60 : Math.min(timeout, 2147483)
+						);
 					}
 					else {
 						output = Promise.resolve(`[unknown tool: ${tool_call.function.name}]`);
