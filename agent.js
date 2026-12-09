@@ -44,7 +44,7 @@ try {
 }
 catch(e) {}
 const API = config.api || 'https://l3p3.de/api/llama/v1/chat/completions';
-const MODEL = config.model || 'bartowski/Qwen_Qwen3.5-9B-GGUF:IQ4_XS';
+const MODEL = config.model;
 const TOOLS = [{
 	type: 'function',
 	function: {
@@ -206,14 +206,15 @@ const agent_run = (prompt, quiet) => {
 		},
 	];
 
-	const next_request = () => (
-		api_request({
-			model: MODEL,
+	const next_request = () => {
+		const request_body = {
 			messages: messages,
 			tools: TOOLS,
 			tool_choice: 'auto',
 			temperature: 0.1
-		}).then(response => {
+		};
+		if (MODEL) request_body.model = MODEL;
+		return api_request(request_body).then(response => {
 			const message = response.choices[0].message;
 			messages.push(message);
 
@@ -255,8 +256,8 @@ const agent_run = (prompt, quiet) => {
 				});
 			}
 			return tools_done.then(next_request);
-		})
-	);
+		});
+	};
 
 	return next_request();
 }
