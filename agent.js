@@ -49,7 +49,7 @@ const TOOLS = [{
 	type: 'function',
 	function: {
 		name: 'run_shell_command',
-		description: 'Execute a ' + (IS_WINDOWS ? 'Windows command prompt (cmd.exe)' : 'bash') + ' command in the local environment and return stdout/stderr. Both outputs are limited to 50KB. The shell is: `' + (IS_WINDOWS ? process.cwd() + '>' : (process.env.USER || 'user') + '@' + os.hostname() + ':' + process.cwd() + '$') + '`.',
+		description: 'Execute a ' + (IS_WINDOWS ? 'Windows command prompt (cmd.exe)' : 'bash') + ' command in the local environment and return stdout/stderr. Each output is limited to 4KB by default. The shell is: `' + (IS_WINDOWS ? process.cwd() + '>' : (process.env.USER || 'user') + '@' + os.hostname() + ':' + process.cwd() + '$') + '`.',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -62,6 +62,12 @@ const TOOLS = [{
 					minimum: 1,
 					maximum: 2147483,
 					description: 'The maximum time in seconds to wait for the command to finish. Example: For stuff that could take very long, use 86400. For instant stuff, use 5.',
+				},
+				output_limit: {
+					type: 'integer',
+					minimum: 1,
+					maximum: 1024,
+					description: 'Maximum stdout and stderr size in KB each. Defaults to 4 to not waste too many tokens. Only set higher when needed.',
 				},
 			},
 			required: ['command'],
@@ -125,12 +131,13 @@ const api_request = body => new Promise((resolve, reject) => {
 	request.end(data);
 });
 
-const command_run = (cmd, timeout) => new Promise(resolve => {
+const command_run = (cmd, timeout, output_limit) => new Promise(resolve => {
+	output_limit *= 1024;
 	let finished = false;
 	let partial_stdout = '';
 	let partial_stderr = '';
 	const child = child_process.exec(cmd, {
-		maxBuffer: 1024 * 50,
+		maxBuffer: output_limit,
 		shell: SHELL,
 		detached: !IS_WINDOWS,
 		env: Object.assign({}, process.env, {
@@ -159,10 +166,10 @@ const command_run = (cmd, timeout) => new Promise(resolve => {
 	child.stdin.on('error', () => {});
 	child.stdin.end();
 	child.stdout.on('data', chunk => {
-		partial_stdout = (partial_stdout + chunk).slice(0, 1024 * 50);
+		partial_stdout = (partial_stdout + chunk).slice(0, output_limit);
 	});
 	child.stderr.on('data', chunk => {
-		partial_stderr = (partial_stderr + chunk).slice(0, 1024 * 50);
+		partial_stderr = (partial_stderr + chunk).slice(0, output_limit);
 	});
 	const timer = setTimeout(() => {
 		if (finished) return;
@@ -219,7 +226,7 @@ const agent_run = (prompt, quiet) => {
 			messages.push(message);
 
 			if (message.content) {
-				console.log('[agent] ' + message.content);
+				console.log(message.content);
 			}
 
 			if (
@@ -237,9 +244,11 @@ const agent_run = (prompt, quiet) => {
 						const args = JSON.parse(tool_call.function.arguments);
 						if (!quiet) console.log(FONT_COMMAND + (IS_WINDOWS ? '> ' : '$ ') + args.command + FONT_NORMAL);
 						const timeout = parseInt(args.timeout);
+						const output_limit = parseInt(args.output_limit);
 						output = command_run(
 							args.command,
-							isNaN(timeout) || timeout < 1 ? 60 : Math.min(timeout, 2147483)
+							isNaN(timeout) || timeout < 1 ? 60 : Math.min(timeout, 2147483),
+							isNaN(output_limit) || output_limit < 1 ? 4 : Math.min(output_limit, 1024)
 						);
 					}
 					else {
@@ -265,11 +274,11 @@ const agent_run = (prompt, quiet) => {
 {
 	const args = process.argv.slice(2);
 	if (!args.length) {
-		console.error('usage: agent [-q] <prompt>');
+		console.error('usage: agent [-v] <prompt>');
 		process.exit(1);
 	}
-	const quiet = args[0] === '-q';
-	if (quiet) args.shift();
+	const quiet = args[0] !== '-v';
+	if (!quiet) args.shift();
 
 	agent_run(
 		args.join(' '),

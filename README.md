@@ -4,14 +4,13 @@ a local command-line agent for an openai-compatible chat api. requires node.js 5
 
 commands run non-interactively with environment settings to reduce pager use. on Windows, the agent
 uses cmd.exe and can also use `bash -c` when a working bash is available.
-commands time out after 60 seconds by default; the agent can request a longer
-timeout when needed.
 
 ## examples
 
 - `$ npx @l3p3/agent "build this project"`
 - `$ agent "what is your version?"` (after `npm install -g @l3p3/agent`)
 - `# agent "fix apt upgrade"`
+- `$ agent -v "do something complicated"`
 
 > [!CAUTION]
 > the agent does whatever it can. do not blame me for damages.
